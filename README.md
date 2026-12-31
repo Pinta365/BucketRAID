@@ -8,27 +8,31 @@ failure.
 ## How the Recovery Works
 
 When you save data, BucketRAID splits it into two parts (A and B) and calculates
-a parity part (A XOR B). All three parts are stored on separate buckets. During
-file load, if any single bucket fails:
+a parity part (A XOR B). All three parts are stored on separate buckets. Since
+XOR is reversible (A XOR B XOR B = A), any part can be restored from the other
+two.
 
-- **If A is missing**: Recover A = Parity XOR B, then merge with B
-- **If B is missing**: Recover B = Parity XOR A, then merge with A
-- **If Parity is missing**: By default, throws error (data integrity risk). If
-  verification is disabled, can still read by merging A and B, but data is
-  unprotected
+A part is restored when it is:
 
-Since XOR is reversible (A XOR B XOR B = A), you can always recover the missing
-part using the other two. This provides automatic, transparent recovery without
-any manual intervention.
+- **missing** from its bucket
+- **unreachable**, for example because the provider has an outage
+- **corrupt**, every part is stored with a SHA-256 checksum
+- **stale**, because its bucket failed during the last save. All parts of a save
+  share a random ID, so parts of different versions are never mixed
+
+This happens automatically when you load a file. Use
+[`verify()`](#verifyfilename-string-autorecover-boolean-promiseverifyresult) to
+check files and write back the restored parts.
 
 **Storage Efficiency**: For 100MB of data, BucketRAID stores 50MB (A) + 50MB
-(B) + 50MB (Parity) = 150MB total (50% overhead). Full replication would require
-300MB (200% overhead) for the same fault tolerance.
+(B) + 50MB (Parity) = 150MB total (50% overhead). Storing three full copies
+would require 300MB (200% overhead). Each part also has 64 bytes for the save
+ID, length and checksum.
 
 ## Quick Start
 
 ```typescript
-import { BucketRAID } from "@bucketraid";
+import { BucketRAID } from "@pinta365/bucketraid";
 
 // Initialize all 3 buckets across different cloud providers
 const [bucketA, bucketB, bucketP] = await BucketRAID.initBuckets(
@@ -75,13 +79,18 @@ console.log(loaded); // Uint8Array [1, 2, 3, 4, 5]
 
 ### Recovery Scenarios
 
-1. **Both A and B available**: Simply merge them (Parity is verified to exist
-   but not read)
-2. **A missing, B and Parity available**: Recover A = Parity XOR B
-3. **B missing, A and Parity available**: Recover B = Parity XOR A
-4. **Parity missing, A and B available**: By default, throws error (data
-   integrity risk). Can be disabled with `verifyParity: false`
-5. **2+ buckets fail**: Data loss (cannot recover)
+1. **A and B are usable**: Merge them, the parity isn't read
+2. **A or B is not usable**: Restore it from the parity and the other part
+3. **The parity is not usable**: Loading works, but another failure would make
+   the file unreadable. Use `verify()` to find and repair this
+4. **Two or more parts are not usable**: Loading throws an error, with a code
+   that tells an outage (`UNAVAILABLE`) from permanent data loss (`DATA_LOSS`)
+
+### Limitations
+
+- There is no locking. Don't save, repair or delete the same file from several
+  places at the same time
+- Files are processed in memory as a whole
 
 ## API Reference
 
@@ -90,7 +99,7 @@ console.log(loaded); // Uint8Array [1, 2, 3, 4, 5]
 #### `BucketRAID.initBuckets(configA, configB, configP, names?): Promise<[string, string, string]>`
 
 Initialize all 3 buckets required for BucketRAID. This is the recommended way to
-set up buckets.
+set up buckets. Names are required if any buckets have the same `bucketName`.
 
 ```typescript
 // Using cloud providers
@@ -145,65 +154,93 @@ const [a, b, p] = await BucketRAID.initBuckets(
 // Array syntax (A, B, P in order)
 const raid = new BucketRAID(["bucket-a", "bucket-b", "bucket-p"]);
 
-// Object syntax (explicit mapping - useful for cost optimization)
+// Object syntax (explicit mapping)
 const raid = new BucketRAID({
-  A: "premium-bucket",
-  B: "premium-bucket",
-  P: "cheap-bucket", // Parity on cheaper storage (only read when A or B fails)
+  A: "bucket-a",
+  B: "bucket-b",
+  P: "cheap-bucket", // Parity on cheaper storage (rarely read)
 });
 ```
 
-**Performance Note**: Since Parity is only read when A or B is missing, you can
-safely put it on slower/cheaper storage. Normal reads only access A and B,
-making them faster.
+The three buckets must be different. For real protection, use different regions
+or providers.
 
 ### Methods
 
-#### `save(filename: string, data: Uint8Array): Promise<void>`
+#### `save(filename: string, data: Uint8Array): Promise<SaveResult>`
 
-Saves data across all 3 buckets.
+Saves data across all 3 buckets. The save succeeds if at least two parts are
+stored, so it works during an outage of one bucket. Check `healthy` in the
+result to find out if the file is fully protected:
 
 ```typescript
 const data = new Uint8Array([1, 2, 3, 4, 5]);
-await raid.save("file.bin", data);
+const result = await raid.save("file.bin", data);
+if (!result.healthy) {
+  console.warn(`Part ${result.failedPart} was not stored:`, result.error);
+  // Run raid.verify("file.bin", true) when the bucket works again
+}
 ```
 
-#### `load(filename: string, verifyParity?: boolean): Promise<Uint8Array | null>`
+Throws an error with the code `SAVE_FAILED` if two or more buckets fail. The
+previous version of the file is then normally still intact.
 
-Loads data with automatic recovery if one bucket fails. **Optimized**: Only
-reads Parity data when needed, but always verifies Parity exists by default for
-data integrity.
+#### `load(filename: string, options?: LoadOptions): Promise<Uint8Array | null>`
 
-- Returns `null` if file doesn't exist on any bucket
-- Throws error if 2+ buckets fail (data loss)
-- **Performance**: If both A and B are available, returns immediately without
-  reading Parity data
-- **Safety**: By default, verifies Parity exists (lightweight check). Throws
-  error if Parity is missing to prevent running with unprotected data.
-- `verifyParity` (default: `true`): Set to `false` to skip parity verification
-  for performance (not recommended)
+Loads data, and restores it if one part can't be used. Only reads the parity
+when it is needed.
+
+- Returns `null` if the file doesn't exist
+- Throws an error with the code `UNAVAILABLE` or `DATA_LOSS` if two or more
+  parts can't be used
+- `requireParity` (default: `false`): Set to `true` to throw an error with the
+  code `PARITY_MISSING` if the parity can't be used, even though the file is
+  intact. This always reads the parity
 
 ```typescript
-// Normal usage - verifies parity exists
 const data = await raid.load("file.bin");
 if (data) {
   console.log("File loaded:", data);
 } else {
   console.log("File not found");
 }
-
-// Skip parity verification (not recommended - data integrity risk)
-const data = await raid.load("file.bin", false);
 ```
 
-**Why verify Parity by default?** If Parity is missing and you don't know,
-you're running with unprotected data. If A or B fails later, recovery will be
-impossible. The verification is lightweight (just checks if file exists) and
-doesn't slow down normal reads.
+#### `verify(filename: string, autoRecover?: boolean): Promise<VerifyResult>`
+
+Reads all three parts of a file and checks their content. Use it for periodic
+health checks, and after an outage. Clears the BucketFS caches of the three
+buckets, so that the stored parts are checked.
+
+- `autoRecover` (default: `false`): If `true`, writes back a part that is
+  missing, corrupt or stale
+
+```typescript
+const health = await raid.verify("file.bin", true);
+console.log(health);
+// {
+//   status: "healthy",
+//   parts: { A: "ok", B: "ok", P: "ok" },
+//   repaired: ["B"], // B was missing, corrupt or stale, and is now restored
+//   errors: {},
+// }
+```
+
+| `status`      | Meaning                                                    |
+| ------------- | ---------------------------------------------------------- |
+| `healthy`     | All parts are intact                                       |
+| `degraded`    | The file can be loaded, but can't handle another failure   |
+| `unavailable` | The file can't be loaded until more buckets can be reached |
+| `lost`        | The file can't be restored                                 |
+| `not-found`   | The file doesn't exist                                     |
+
+Each part is `ok`, `missing`, `corrupt`, `stale` or `unreachable`.
 
 #### `delete(filename: string): Promise<void>`
 
-Deletes file from all 3 buckets.
+Deletes the file from all 3 buckets. Throws an error with the code
+`DELETE_FAILED` if any bucket fails. Delete the file again when the bucket
+works, otherwise a part is left behind.
 
 ```typescript
 await raid.delete("file.bin");
@@ -211,7 +248,8 @@ await raid.delete("file.bin");
 
 #### `exists(filename: string): Promise<boolean>`
 
-Checks if file exists on any bucket.
+Checks if any part of the file exists. Use `verify()` to find out if the file is
+intact.
 
 ```typescript
 if (await raid.exists("file.bin")) {
@@ -221,46 +259,12 @@ if (await raid.exists("file.bin")) {
 
 #### `listFiles(): Promise<string[]>`
 
-Lists all files across all buckets (deduplicated).
+Lists all files across all buckets (deduplicated). Works while one bucket is
+failing.
 
 ```typescript
 const files = await raid.listFiles();
 console.log("Files:", files);
-```
-
-#### `verify(filename: string, autoRecover?: boolean): Promise<{partA, partB, parity, healthy, recovered?}>`
-
-Verifies the health of all parts for a file. Useful for periodic health checks
-without reading the full file.
-
-- `autoRecover` (default: `false`): If `true`, automatically recovers and writes
-  back any missing parts that can be recovered
-- Returns status of each part and optionally which parts were recovered
-
-```typescript
-// Basic verification (read-only)
-const health = await raid.verify("file.bin");
-console.log(health);
-// { partA: true, partB: true, parity: true, healthy: true }
-// healthy = true means at least 2 parts exist (can recover from 1 failure)
-
-// Auto-recover missing parts
-const health = await raid.verify("file.bin", true);
-console.log(health);
-// {
-//   partA: true, partB: true, parity: true, healthy: true,
-//   recovered: { parity: true }  // Parity was missing and has been recovered
-// }
-```
-
-#### `verifyParity(filename: string): Promise<boolean>`
-
-Quick check if parity exists for a file. Useful for ensuring data integrity.
-
-```typescript
-if (await raid.verifyParity("file.bin")) {
-  console.log("Parity exists - data is protected");
-}
 ```
 
 ## Examples
@@ -268,7 +272,7 @@ if (await raid.verifyParity("file.bin")) {
 ### Using Different Storage Providers
 
 ```typescript
-import { BucketRAID } from "@bucketraid";
+import { BucketRAID } from "@pinta365/bucketraid";
 
 // Mix different cloud providers for redundancy
 const [s3Bucket, r2Bucket, gcsBucket] = await BucketRAID.initBuckets(
@@ -311,7 +315,7 @@ const raid = new BucketRAID({
 ### Handling Large Files
 
 ```typescript
-// Works with files of any size
+// The whole file is held in memory
 const largeFile = await Deno.readFile("large-video.mp4");
 await raid.save("video.mp4", largeFile);
 
@@ -323,42 +327,31 @@ await Deno.writeFile("recovered-video.mp4", recovered!);
 ### Error Handling
 
 ```typescript
+import { BucketRAIDError } from "@pinta365/bucketraid";
+
 try {
   const data = await raid.load("file.bin");
   if (!data) {
     console.log("File not found");
   }
 } catch (error) {
-  if (error.message.includes("Data loss")) {
-    console.error("Multiple buckets failed - data cannot be recovered");
-  } else if (error.message.includes("Data integrity risk")) {
-    console.error(
-      "Parity missing - data is unprotected. Restore parity immediately!",
-    );
+  if (error instanceof BucketRAIDError && error.code === "UNAVAILABLE") {
+    console.error("Too many buckets are down, try again later", error.errors);
+  } else if (error instanceof BucketRAIDError && error.code === "DATA_LOSS") {
+    console.error("The file can't be restored");
   } else {
-    console.error("Error:", error);
+    throw error;
   }
 }
 ```
 
-### Auto-Recovery with verify()
-
-Use `verify()` with `autoRecover: true` to automatically repair missing parts:
+### Checking All Files
 
 ```typescript
-// Check health and automatically recover any missing parts
-const health = await raid.verify("file.bin", true);
-
-if (health.recovered) {
-  console.log("Recovered missing parts:", health.recovered);
-  // { partA: true } - A was missing and has been recovered
-  // { parity: true } - Parity was missing and has been recalculated
-}
-
-if (health.healthy) {
-  console.log("File is healthy - all parts exist or have been recovered");
-} else {
-  console.error("File is unhealthy - cannot recover (2+ parts missing)");
+for (const file of await raid.listFiles()) {
+  const { status, repaired } = await raid.verify(file, true);
+  if (repaired.length > 0) console.log(`Repaired ${file}:`, repaired);
+  if (status !== "healthy") console.error(`${file} is ${status}`);
 }
 ```
 
@@ -368,19 +361,19 @@ Since parity is only used for recovery (not normal reads), you can optimize
 costs by putting parity on cheaper storage:
 
 ```typescript
-import { BucketRAID } from "@bucketraid";
+import { BucketRAID } from "@pinta365/bucketraid";
 
 // Initialize with premium storage for data, cheaper storage for parity
 const [premiumA, premiumB, cheapP] = await BucketRAID.initBuckets(
   {
     provider: "aws-s3",
-    bucketName: "premium-fast",
+    bucketName: "premium-fast-east",
     region: "us-east-1",
     credentials: { accessKeyId: "...", secretAccessKey: "..." },
   },
   {
     provider: "aws-s3",
-    bucketName: "premium-fast",
+    bucketName: "premium-fast-west",
     region: "us-west-2",
     credentials: { accessKeyId: "...", secretAccessKey: "..." },
   },
@@ -395,7 +388,7 @@ const [premiumA, premiumB, cheapP] = await BucketRAID.initBuckets(
 const raid = new BucketRAID({
   A: premiumA, // Fast storage for data
   B: premiumB, // Fast storage for data
-  P: cheapP, // Cheaper storage for parity (only read when A or B fails)
+  P: cheapP, // Cheaper storage for parity (rarely read)
 });
 ```
 

@@ -1,10 +1,27 @@
 {
   "name": "@pinta365/bucketraid",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "A fault-tolerant storage system using RAID-5 style XOR parity across multiple BucketFS buckets",
   "exports": "./mod.ts",
+  "license": "MIT",
+  "tasks": {
+    "pre:push": "deno fmt --check && deno lint && deno check mod.ts && deno test -A"
+  },
+  "publish": {
+    "exclude": [
+      "test",
+      ".github"
+    ]
+  },
+  "minimumDependencyAge": {
+    "age": "P1D",
+    "exclude": [
+      "jsr:@pinta365/bucketfs"
+    ]
+  },
   "imports": {
-    "@pinta365/bucketfs": "jsr:@pinta365/bucketfs@^0.1.0",
-    "@std/assert": "jsr:@std/assert@1"
+    "@cross/test": "jsr:@cross/test@^0.0.14",
+    "@pinta365/bucketfs": "jsr:@pinta365/bucketfs@^0.3.0",
+    "@std/assert": "jsr:@std/assert@^1.0.19"
   }
 }
